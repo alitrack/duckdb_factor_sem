@@ -231,6 +231,70 @@ def srml(R, L, uni):
     return float(np.sqrt((diff[mask] ** 2).mean()))
 
 
+# ------------------------------------------------------------------ parallel
+class PCG32:
+    """PCG32 (XSH-RR) — identical to the Rust impl in src/parallel.rs."""
+    _MULT = 6364136223846793005
+    _INC = 1442695040888963407
+    def __init__(self, seed=1234):
+        self.state = 0
+        self._advance()
+        self.state = (self.state + seed) & 0xFFFFFFFFFFFFFFFF
+        self._advance()
+    def _advance(self):
+        self.state = (self.state * self._MULT + self._INC) & 0xFFFFFFFFFFFFFFFF
+    def _u32(self):
+        prev = self.state
+        self._advance()
+        x = (((prev >> 18) ^ prev) >> 27) & 0xFFFFFFFF
+        rot = (prev >> 27) & 31
+        return ((x >> rot) | (x << ((32 - rot) & 31))) & 0xFFFFFFFF
+    def uniform(self):
+        return self._u32() / 4294967296.0
+    def normal(self):
+        while True:
+            u1 = self.uniform()
+            if u1 > 1e-12:
+                break
+        u2 = self.uniform()
+        return np.sqrt(-2.0 * np.log(u1)) * np.cos(2.0 * np.pi * u2)
+
+
+def _corr(M):
+    R = np.corrcoef(M, rowvar=False)
+    R = (R + R.T) / 2
+    np.fill_diagonal(R, 1.0)
+    return R
+
+
+def _eigdesc(R):
+    w = np.linalg.eigvalsh(R)
+    return np.sort(w)[::-1]
+
+
+def parallel_analysis(X, n_iter=20, quant=0.95, seed=1234):
+    """Horn parallel analysis (PC-based) — psych fa.parallel(fa='pc') / JASP
+    default. Returns dict of pc_eigen, threshold, ncomp."""
+    p = X.shape[1]
+    n = X.shape[0]
+    pc = _eigdesc(_corr(X))
+    rng = PCG32(seed)
+    sims = np.empty((n_iter, p))
+    for k in range(n_iter):
+        G = np.array([[rng.normal() for _ in range(p)] for _ in range(n)])
+        sims[k] = _eigdesc(_corr(G))
+    thr = np.quantile(sims, quant, axis=0)   # linear interpolation (numpy)
+    ncomp = int(np.sum(pc > thr))
+    return {"p": p, "n": n, "n_iter": n_iter, "quant": quant, "seed": seed,
+            "pc_eigen": pc.tolist(), "threshold": thr.tolist(), "ncomp": ncomp}
+
+
+def parallel_case(X, **kw):
+    r = parallel_analysis(X, **kw)
+    r["data"] = X.tolist()
+    return r
+
+
 # --------------------------------------------------------------------- data
 def make_data(n, p, q, seed):
     """Two-block factor structure: each variable loads strongly (0.85-0.98)
@@ -316,6 +380,16 @@ def main():
         print(f"case {i}: {c['method']}+{c['rotate']} p={c['p']} q={c['q']} "
               f"it={c['rotation']} srml={c['srml']:.4f} phi={ob}{mr}")
         print("   rotL", np.round(np.array(c["loadings_rotated"]), 3).tolist())
+
+    # parallel-analysis fixture (reuses case-0 data = clear 2-factor structure)
+    pa0 = parallel_case(np.array(cases[0]["data"]))
+    pa1 = parallel_case(np.array(cases[1]["data"]))   # p=9 3-factor
+    pa2 = parallel_case(np.array(cases[3]["data"]))   # p=5 1-factor
+    with open("test/par_ref.json", "w") as fh:
+        json.dump([pa0, pa1, pa2], fh, indent=1)
+    for i, c in enumerate([pa0, pa1, pa2]):
+        print(f"par {i}: p={c['p']} n={c['n']} ncomp={c['ncomp']} "
+              f"pc={np.round(c['pc_eigen'],3).tolist()} thr={np.round(c['threshold'],3).tolist()}")
 
 
 if __name__ == "__main__":

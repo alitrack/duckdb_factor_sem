@@ -26,6 +26,7 @@ use libduckdb_sys::{
 
 mod math;
 mod efa;
+mod parallel;
 use math::{cfa_cov_fit, cfa_fit, sample_cov};
 use efa::efa_fit;
 
@@ -144,6 +145,15 @@ fn register_all(reg: &impl Registrar) -> Result<(), ExtensionError> {
                 .param(TypeId::Varchar) // rotate: none|varimax
                 .returns(TypeId::Varchar)
                 .function(efa_fn),
+        )?;
+        reg.register_scalar(
+            ScalarFunctionBuilder::new("parallel_analysis")
+                .param(TypeId::Varchar) // data
+                .param(TypeId::Varchar) // n_iter (default 20)
+                .param(TypeId::Varchar) // quant (default 0.95)
+                .param(TypeId::Varchar) // seed (default 1234)
+                .returns(TypeId::Varchar)
+                .function(parallel_fn),
         )?;
     }
     Ok(())
@@ -351,6 +361,106 @@ fn efa_str(data_s: &str, q_s: &str, m_s: &str, rot_s: &str) -> Result<String, St
     Ok(efa_build_json(&res))
 }
 
+// ─── Parallel analysis glue ─────────────────────────────────────────────────
+
+fn parallel_build_json(r: &parallel::ParallelResult) -> String {
+    let f = fmt_f;
+    let arr = |v: &[f64]| {
+        format!(
+            "[{}]",
+            v.iter().map(|x| f(*x)).collect::<Vec<_>>().join(",")
+        )
+    };
+    format!(
+        "{{\"meta\":{{\"p\":{},\"n\":{},\"n_iter\":{},\"quant\":{},\"seed\":{}}},\"method\":\"pc\",\"pc_eigen\":{e},\"threshold\":{t},\"ncomp\":{c}}}",
+        r.p,
+        r.n,
+        r.n_iter,
+        f(r.quant),
+        r.seed,
+        e = arr(&r.pc_eigen),
+        t = arr(&r.threshold),
+        c = r.ncomp
+    )
+}
+
+fn parallel_str(
+    data_s: &str,
+    niter_s: &str,
+    quant_s: &str,
+    seed_s: &str,
+) -> Result<String, String> {
+    let mut rows: Vec<Vec<f64>> = Vec::new();
+    for part in data_s.split('|') {
+        let t = part.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let nums = math::parse_numbers(t).map_err(|_| "bad data numbers".to_string())?;
+        if nums.is_empty() {
+            continue;
+        }
+        rows.push(nums);
+    }
+    if rows.len() < 2 {
+        return Err("need at least 2 rows of data".to_string());
+    }
+    let p = rows[0].len();
+    for (i, r) in rows.iter().enumerate() {
+        if r.len() != p {
+            return Err(format!("row {} has {} cols, expected {}", i, r.len(), p));
+        }
+    }
+    let n = rows.len();
+    let n_iter = niter_s.trim().parse::<usize>().unwrap_or(20).max(1);
+    let quant = quant_s.trim().parse::<f64>().unwrap_or(0.95);
+    let seed = seed_s.trim().parse::<u64>().unwrap_or(1234);
+    if !(0.0..1.0).contains(&quant) {
+        return Err("quant must be in (0,1)".to_string());
+    }
+    let mut flat = vec![0.0f64; n * p];
+    for (i, r) in rows.iter().enumerate() {
+        for (j, v) in r.iter().enumerate() {
+            flat[i * p + j] = *v;
+        }
+    }
+    let res = parallel::parallel_analysis(&flat, n, p, n_iter, quant, seed)
+        .ok_or_else(|| "parallel analysis failed (bad dims)".to_string())?;
+    Ok(parallel_build_json(&res))
+}
+
+unsafe extern "C" fn parallel_fn(
+    _info: libduckdb_sys::duckdb_function_info,
+    input: duckdb_data_chunk,
+    output: duckdb_vector,
+) {
+    let n = usize::try_from(unsafe { duckdb_data_chunk_get_size(input) }).unwrap_or(0);
+    let rx = unsafe { VectorReader::new(input, 0) }; // data VARCHAR
+    let rn = unsafe { VectorReader::new(input, 1) }; // n_iter VARCHAR
+    let rq = unsafe { VectorReader::new(input, 2) }; // quant VARCHAR
+    let rs = unsafe { VectorReader::new(input, 3) }; // seed VARCHAR
+    let mut out = unsafe { VectorWriter::new(output) };
+    for i in 0..n {
+        if !unsafe { rx.is_valid(i) }
+            || !unsafe { rn.is_valid(i) }
+            || !unsafe { rq.is_valid(i) }
+            || !unsafe { rs.is_valid(i) }
+        {
+            unsafe { out.set_null(i) };
+            continue;
+        }
+        let data_s = unsafe { rx.read_str(i) };
+        let niter_s = unsafe { rn.read_str(i) };
+        let quant_s = unsafe { rq.read_str(i) };
+        let seed_s = unsafe { rs.read_str(i) };
+        if let Ok(j) = parallel_str(data_s, niter_s, quant_s, seed_s) {
+            unsafe { out.write_str(i, &j) };
+        } else {
+            unsafe { out.set_null(i) };
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -364,6 +474,76 @@ mod tests {
         assert_eq!(v["df"].as_i64().unwrap(), 0);
         assert!(v["rmsea"].as_f64().unwrap().abs() < 1e-6);
         assert!((v["cfi"].as_f64().unwrap() - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn parallel_analysis_matches_oracle() {
+        // Three parallel-analysis cases (2/3/1-factor structures) against the
+        // Python oracle (test/par_ref.json), which uses the SAME PCG32 RNG, so
+        // pc_eigen/threshold/ncomp must agree bit-for-bit (eigenvalues to 1e-6).
+        let close = |a: f64, b: f64, tol: f64| (a - b).abs() < tol;
+        let ref_v: serde_json::Value =
+            serde_json::from_str(include_str!("../test/par_ref.json")).unwrap();
+        let cases = ref_v.as_array().unwrap();
+        for (idx, c) in cases.iter().enumerate() {
+            let p = c["p"].as_u64().unwrap() as usize;
+            let n = c["n"].as_u64().unwrap() as usize;
+            let n_iter = c["n_iter"].as_u64().unwrap() as usize;
+            let quant = c["quant"].as_f64().unwrap();
+            let seed = c["seed"].as_u64().unwrap();
+            // rebuild data string: rows '|' , cells ' '
+            let rows: Vec<String> = c["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| {
+                    r.as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|x| x.as_f64().unwrap().to_string())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .collect();
+            let data_s = rows.join("|");
+            let j = parallel_str(&data_s, &n_iter.to_string(), &quant.to_string(), &seed.to_string())
+                .unwrap();
+            let r: serde_json::Value = serde_json::from_str(&j).unwrap();
+            // meta
+            assert_eq!(r["meta"]["p"].as_u64().unwrap() as usize, p);
+            assert_eq!(r["meta"]["n"].as_u64().unwrap() as usize, n);
+            assert_eq!(r["meta"]["n_iter"].as_u64().unwrap() as usize, n_iter);
+            assert_eq!(r["meta"]["seed"].as_u64().unwrap(), seed);
+            // ncomp (the authoritative decision)
+            assert_eq!(
+                r["ncomp"].as_u64().unwrap(),
+                c["ncomp"].as_u64().unwrap(),
+                "case {idx} ncomp"
+            );
+            // pc_eigen — same Jacobi eigenvalues to high precision
+            let pe_r = r["pc_eigen"].as_array().unwrap();
+            let pe_c = c["pc_eigen"].as_array().unwrap();
+            for i in 0..p {
+                assert!(
+                    close(pe_r[i].as_f64().unwrap(), pe_c[i].as_f64().unwrap(), 1e-5),
+                    "case {idx} pc_eigen[{i}] {} vs {}",
+                    pe_r[i],
+                    pe_c[i]
+                );
+            }
+            // threshold — PCG32 identical, but percentile/eig ordering can shift
+            // in the last bit; allow 1e-4
+            let th_r = r["threshold"].as_array().unwrap();
+            let th_c = c["threshold"].as_array().unwrap();
+            for i in 0..p {
+                assert!(
+                    close(th_r[i].as_f64().unwrap(), th_c[i].as_f64().unwrap(), 1e-4),
+                    "case {idx} threshold[{i}] {} vs {}",
+                    th_r[i],
+                    th_c[i]
+                );
+            }
+        }
     }
 
     #[test]
